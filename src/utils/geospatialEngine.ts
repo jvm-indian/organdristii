@@ -1,4 +1,7 @@
-import { fromArrayBuffer } from 'geotiff';
+import { fromBlob } from 'geotiff';
+
+const DEFAULT_MAX_PIXELS = 1024 * 1024; // 1MP resampled target
+const DEFAULT_MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1GB limit
 
 export interface RasterData {
   width: number;
@@ -8,16 +11,70 @@ export interface RasterData {
   max: number;
 }
 
-export const loadGeoTiff = async (file: File): Promise<RasterData> => {
-  const arrayBuffer = await file.arrayBuffer();
-  const tiff = await fromArrayBuffer(arrayBuffer);
+export interface GeoTiffLoadOptions {
+  maxPixels?: number;
+  maxUploadBytes?: number;
+}
+
+const getTargetDimensions = (width: number, height: number, maxPixels: number) => {
+  const totalPixels = width * height;
+  if (totalPixels <= maxPixels) {
+    return { width, height };
+  }
+
+  const scale = Math.sqrt(maxPixels / totalPixels);
+  return {
+    width: Math.max(1, Math.floor(width * scale)),
+    height: Math.max(1, Math.floor(height * scale)),
+  };
+};
+
+export const loadGeoTiff = async (file: File, options: GeoTiffLoadOptions = {}): Promise<RasterData> => {
+  const maxPixels = options.maxPixels ?? DEFAULT_MAX_PIXELS;
+  const maxUploadBytes = options.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+
+  if (file.size > maxUploadBytes) {
+    throw new Error(`GeoTIFF is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Max supported size is ${(maxUploadBytes / (1024 * 1024)).toFixed(0)} MB.`);
+  }
+
+  // Use fromBlob instead of loading strict ArrayBuffer to save memory.
+  // This allows the parser to read chunks as needed and avoids 2x memory overhead.
+  
+  const tiff = await fromBlob(file);
   const image = await tiff.getImage();
   const width = image.getWidth();
   const height = image.getHeight();
-  const rasters = await image.readRasters();
   
-  // Assume single band for simplicity or take the first band
-  const data = rasters[0] as Float32Array | Uint16Array | Uint8Array;
+  // Aggressively downsample if unrelated huge dimensions
+  const target = getTargetDimensions(width, height, maxPixels);
+  
+  console.log(`Loading GeoTIFF: Original ${width}x${height}, Resampling to ${target.width}x${target.height}`);
+
+  const rasters = await image.readRasters({
+    width: target.width,
+    height: target.height,
+    interleave: false, // DO NOT interleave, we want separate bands
+    // samples: [0], // Auto-detect or default to first
+  });
+  
+  // Normalize band selection:
+  // rasters might be [band1, band2, ...] or just a TypedArray if single band.
+  // geotiff.js readRasters behavior varies by 'interleave' and structure.
+  
+  let data: Float32Array | Uint16Array | Uint8Array;
+  
+  if (Array.isArray(rasters)) {
+     // Multi-band, take first
+     data = rasters[0] as any;
+  } else {
+     // Single band
+     data = rasters as any;
+  }
+
+  // Ensure data is Float32 for subsequent math
+  if (!(data instanceof Float32Array)) {
+    data = Float32Array.from(data);
+  }
   
   let min = Infinity;
   let max = -Infinity;
@@ -29,7 +86,7 @@ export const loadGeoTiff = async (file: File): Promise<RasterData> => {
     if (val > max) max = val;
   }
 
-  return { width, height, data, min, max };
+  return { width: target.width, height: target.height, data, min, max };
 };
 
 export const calculateDrift = (past: RasterData, present: RasterData): Float32Array => {
@@ -47,116 +104,47 @@ export const calculateDrift = (past: RasterData, present: RasterData): Float32Ar
   return drift;
 };
 
-export const detectAnomalies = (drift: Float32Array): { anomalies: Uint8Array, count: number, stats: any } => {
-  // Refined Anomaly Detection using a simplified Isolation Forest approach for 1D data.
-  // This is more robust than simple thresholding as it isolates anomalies based on path length in random trees.
 
-  const n = drift.length;
-  const numTrees = 10; // Number of trees (kept low for real-time performance in JS)
-  const subSampleSize = Math.min(n, 256); // Subsample size
-  const heightLimit = Math.ceil(Math.log2(subSampleSize));
+export const detectAnomalies = async (drift: Float32Array): Promise<{ anomalies: Uint8Array, count: number, stats: any }> => {
+  return new Promise((resolve, reject) => {
+    // Determine path based on Vite's import.meta.url
+    // In dev, this works. In prod, Vite puts the worker in assets.
+    const worker = new Worker(new URL('../workers/anomalyWorker.ts', import.meta.url), { type: 'module' });
 
-  // Helper to build a random tree on a subsample
-  const buildTree = (data: Float32Array, depth: number): any => {
-    if (depth >= heightLimit || data.length <= 1) {
-      return { type: 'leaf', size: data.length };
-    }
-    
-    let min = Infinity;
-    let max = -Infinity;
-    for(let i=0; i<data.length; i++) {
-        if(data[i] < min) min = data[i];
-        if(data[i] > max) max = data[i];
-    }
-
-    if (min === max) return { type: 'leaf', size: data.length };
-
-    const splitValue = min + Math.random() * (max - min);
-    const leftData = new Float32Array(data.length); // Max possible size
-    const rightData = new Float32Array(data.length);
-    let l = 0, r = 0;
-
-    for(let i=0; i<data.length; i++) {
-        if (data[i] < splitValue) leftData[l++] = data[i];
-        else rightData[r++] = data[i];
-    }
-
-    return {
-      type: 'node',
-      splitValue,
-      left: buildTree(leftData.subarray(0, l), depth + 1),
-      right: buildTree(rightData.subarray(0, r), depth + 1)
+    worker.onmessage = (e) => {
+      const { success, error, anomalies, count, stats } = e.data;
+      worker.terminate();
+      
+      if (success) {
+        resolve({ anomalies, count, stats });
+      } else {
+        console.error("Worker Error:", error);
+        // Fallback to sync if worker fails? 
+        // For now, reject to surface error.
+        reject(error);
+      }
     };
-  };
 
-  // Helper to calculate path length
-  const pathLength = (val: number, node: any, depth: number): number => {
-    if (node.type === 'leaf') {
-      return depth + c(node.size);
-    }
-    if (val < node.splitValue) {
-      return pathLength(val, node.left, depth + 1);
-    } else {
-      return pathLength(val, node.right, depth + 1);
-    }
-  };
+    worker.onerror = (err) => {
+      worker.terminate();
+      reject(err);
+    };
 
-  const c = (size: number): number => {
-    if (size <= 1) return 0;
-    return 2 * (Math.log(size - 1) + 0.5772156649) - (2 * (size - 1) / size);
-  };
-
-  // Build Forest
-  const forest: any[] = [];
-  for (let i = 0; i < numTrees; i++) {
-    // Create random subsample
-    const sample = new Float32Array(subSampleSize);
-    for (let j = 0; j < subSampleSize; j++) {
-      sample[j] = drift[Math.floor(Math.random() * n)];
-    }
-    forest.push(buildTree(sample, 0));
-  }
-
-  // Score all points
-  const scores = new Float32Array(n);
-  let minScore = Infinity;
-  let maxScore = -Infinity;
-
-  for (let i = 0; i < n; i++) {
-    let avgPathLen = 0;
-    for (let j = 0; j < numTrees; j++) {
-      avgPathLen += pathLength(drift[i], forest[j], 0);
-    }
-    avgPathLen /= numTrees;
-    
-    // Anomaly Score formula: 2^(-E(h(x)) / c(n))
-    const score = Math.pow(2, -avgPathLen / c(subSampleSize));
-    scores[i] = score;
-    
-    if (score < minScore) minScore = score;
-    if (score > maxScore) maxScore = score;
-  }
-
-  // Thresholding
-  // We are looking for high anomaly scores AND negative drift (degradation)
-  // Isolation Forest assigns high scores (close to 1) to anomalies.
-  // Normal points have scores around 0.5 or lower.
-  
-  const anomalyThreshold = 0.65; // Tunable parameter
-  const anomalies = new Uint8Array(n);
-  let count = 0;
-
-  for (let i = 0; i < n; i++) {
-    if (scores[i] > anomalyThreshold && drift[i] < -0.05) { // Check for negative drift
-      anomalies[i] = 1;
-      count++;
-    }
-  }
-
-  console.log(`[Shuddhi AI] Isolation Forest - Max Score: ${maxScore}, Min Score: ${minScore}, Anomalies: ${count}`);
-
-  return { anomalies, count, stats: { maxScore, minScore, threshold: anomalyThreshold } };
+    // Send data
+    // We CAN transfer the drift buffer if we don't need it on the main thread anymore, 
+    // but React ref might hold it. Safest to copy for now (browser handles structured clone).
+    // If memory is tight, transfer: [drift.buffer] but drift acts as a view, so check buffer usage.
+    worker.postMessage({ drift: drift }, [drift.buffer]); 
+  });
 };
+
+/* 
+// Old Sync Implementation (kept for reference or fallback if needed)
+export const detectAnomaliesSync = (drift: Float32Array): { anomalies: Uint8Array, count: number, stats: any } => {
+  // ... (previous code)
+};
+*/
+
 
 export const calculateSunPosition = (lat: number, lon: number, date: Date): number => {
   // Simplified solar altitude calculation for the web prototype

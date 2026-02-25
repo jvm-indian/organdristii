@@ -65,7 +65,8 @@ export const trainAndPredictAnomalies = async (history: TimeSeriesPoint[], onPro
     inputs.push(values.slice(i, i + windowSize));
   }
 
-  const xs = tf.tensor3d(inputs, [inputs.length, windowSize, 1]);
+  // Reshape inputs to 3D for LSTM: [samples, timeSteps, features]
+  const xs = tf.tensor2d(inputs, [inputs.length, windowSize]).reshape([inputs.length, windowSize, 1]);
   
   // Autoencoder: Input -> Encoder -> Latent -> Decoder -> Output (Same as Input)
   // We want the model to learn the "normal" patterns.

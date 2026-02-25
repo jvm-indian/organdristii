@@ -18,25 +18,42 @@ function App() {
   const pastRasterRef = useRef<RasterData | null>(null);
   const presentRasterRef = useRef<RasterData | null>(null);
 
+  const [uploadProgress, setUploadProgress] = useState<{past: boolean, present: boolean}>({past: false, present: false});
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, type: 'past' | 'present') => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
-      if (type === 'past') setPastFile(file);
-      else setPresentFile(file);
+      setResultReady(false);
+      setSelectedPixel(null);
+      setSolarData(null);
+      
+      setUploadProgress(prev => ({ ...prev, [type]: true }));
 
       // Load and preview immediately
       try {
         const raster = await loadGeoTiff(file);
         if (type === 'past') {
+          setPastFile(file);
           pastRasterRef.current = raster;
           if (canvasPastRef.current) renderToCanvas(raster, canvasPastRef.current);
         } else {
+          setPresentFile(file);
           presentRasterRef.current = raster;
           if (canvasPresentRef.current) renderToCanvas(raster, canvasPresentRef.current);
         }
       } catch (err) {
         console.error("Failed to load GeoTIFF", err);
-        alert("Error loading GeoTIFF. Ensure it is a valid single-band raster.");
+        if (type === 'past') {
+          setPastFile(null);
+          pastRasterRef.current = null;
+        } else {
+          setPresentFile(null);
+          presentRasterRef.current = null;
+        }
+        const message = err instanceof Error ? err.message : 'Unknown error';
+        alert(`Error loading GeoTIFF: ${message}. Try a smaller file or convert to a lower resolution single-band raster.`);
+      } finally {
+        setUploadProgress(prev => ({ ...prev, [type]: false }));
       }
     }
   };
@@ -52,10 +69,10 @@ function App() {
     setSolarData(null);
     
     // Allow UI to update
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
         const drift = calculateDrift(pastRasterRef.current!, presentRasterRef.current!);
-        const { anomalies, count, stats } = detectAnomalies(drift);
+        const { anomalies, count, stats } = await detectAnomalies(drift);
         
         console.log("Analysis Result:", { count, stats });
 
@@ -223,15 +240,17 @@ function App() {
 
             <button
               onClick={runAnalysis}
-              disabled={!pastFile || !presentFile || isProcessing}
+              disabled={!pastFile || !presentFile || isProcessing || uploadProgress.past || uploadProgress.present}
               className={`mt-6 w-full py-3 px-4 rounded-lg font-bold text-lg flex items-center justify-center gap-2 transition-all
-                ${!pastFile || !presentFile 
+                ${(!pastFile || !presentFile || uploadProgress.past || uploadProgress.present) 
                   ? 'bg-stone-700 text-stone-500 cursor-not-allowed' 
                   : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg hover:shadow-emerald-900/20'
                 }`}
             >
               {isProcessing ? (
                 <span className="animate-pulse">Processing Spectral Harmonics...</span>
+              ) : uploadProgress.past || uploadProgress.present ? (
+                <span className="animate-pulse">Loading High-Res GeoTIFF...</span>
               ) : (
                 <>
                   <Play size={20} /> Run Shuddhi AI (Analyze Drift)
